@@ -15,6 +15,7 @@
 // NOTE: Many IR obstacle sensors are active LOW when they see an obstacle.
 // If your sensors behave oppositely, change FRONT_IR_ACTIVE_LOW / BACK_IR_ACTIVE_LOW.
 
+
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
