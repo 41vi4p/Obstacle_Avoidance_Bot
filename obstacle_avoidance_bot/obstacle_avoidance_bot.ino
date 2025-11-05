@@ -1,7 +1,8 @@
-// Obstacle avoidance sketch for ESP32
+// Obstacle avoidance sketch for ESP32 with WiFi control
 // - 1 ultrasonic sensor (HC-SR04)
 // - 2 IR modules (front and back)
-// - Motor driver with simple direction pins (no PWM / speed control)
+// - Motor driver with PWM speed control
+// - WiFi Access Point for web-based manual control
 //
 // Pin assumptions and wiring:
 // - HC-SR04 TRIG -> TRIG_PIN
@@ -15,6 +16,8 @@
 // If your sensors behave oppositely, change FRONT_IR_ACTIVE_LOW / BACK_IR_ACTIVE_LOW.
 
 #include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
 
 // Detect ESP32 platform for LEDC support
 #if defined(ARDUINO_ARCH_ESP32) || defined(ESP32)
@@ -23,7 +26,19 @@
 #define USE_ESP32_LEDC 0
 #endif
 
+// WiFi AP Configuration
+const char* AP_SSID = "ObstacleBot";
+const char* AP_PASSWORD = "robot123";  // Min 8 characters
 
+// Web server on port 80
+WebServer server(80);
+
+// Mode: AUTO (obstacle avoidance) or MANUAL (web control)
+enum BotMode { AUTO, MANUAL };
+BotMode currentMode = AUTO;
+
+// Default speed (0-255)
+uint8_t MOTOR_SPEED = 200;
 
 // --- Pin configuration (change to match your wiring) ---
 // Ultrasonic
@@ -54,8 +69,7 @@ const int RIGHT_PWM_CHANNEL = 1;
 const int PWM_FREQ = 2000; // Hz
 const int PWM_RESOLUTION = 8; // bits (0-255)
 
-// Default speed (0-255)
-uint8_t MOTOR_SPEED = 200;
+
 
 // PWM abstraction helpers
 void setupPWM() {
@@ -167,6 +181,386 @@ long readUltrasonicCM() {
   return distanceCm;
 }
 
+// ======================== WEB SERVER HANDLERS ========================
+
+const char HTML_PAGE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Obstacle Bot Control</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      min-height: 100vh;
+      padding: 10px;
+      color: #fff;
+      touch-action: manipulation;
+    }
+    .container {
+      max-width: 500px;
+      margin: 0 auto;
+      padding: 20px;
+    }
+    h1 {
+      text-align: center;
+      margin-bottom: 25px;
+      font-size: 1.8rem;
+      text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+    }
+    .card {
+      background: rgba(255,255,255,0.95);
+      border-radius: 15px;
+      padding: 20px;
+      margin-bottom: 20px;
+      box-shadow: 0 8px 32px rgba(0,0,0,0.2);
+      color: #333;
+    }
+    .mode-switch {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 15px;
+    }
+    .mode-btn {
+      flex: 1;
+      padding: 15px;
+      font-size: 1rem;
+      font-weight: bold;
+      border: none;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: all 0.3s;
+      text-transform: uppercase;
+    }
+    .mode-btn.active {
+      background: #667eea;
+      color: white;
+      box-shadow: 0 4px 15px rgba(102,126,234,0.4);
+    }
+    .mode-btn:not(.active) {
+      background: #e0e0e0;
+      color: #666;
+    }
+    .status {
+      padding: 12px;
+      background: #f0f0f0;
+      border-radius: 8px;
+      text-align: center;
+      font-weight: bold;
+      margin-top: 10px;
+      color: #667eea;
+    }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin: 20px 0;
+    }
+    .control-btn {
+      padding: 0;
+      border: none;
+      border-radius: 12px;
+      font-size: 1.5rem;
+      cursor: pointer;
+      transition: all 0.2s;
+      background: #667eea;
+      color: white;
+      box-shadow: 0 4px 15px rgba(102,126,234,0.3);
+      min-height: 70px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .control-btn:active {
+      transform: scale(0.95);
+      box-shadow: 0 2px 8px rgba(102,126,234,0.4);
+    }
+    .control-btn:disabled {
+      background: #ccc;
+      cursor: not-allowed;
+      box-shadow: none;
+    }
+    .control-btn.stop {
+      background: #e74c3c;
+      grid-column: 2;
+    }
+    .empty { visibility: hidden; }
+    .speed-control {
+      margin-top: 20px;
+    }
+    .speed-label {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      font-weight: bold;
+      color: #667eea;
+    }
+    input[type="range"] {
+      width: 100%;
+      height: 8px;
+      border-radius: 5px;
+      background: #ddd;
+      outline: none;
+      -webkit-appearance: none;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: #667eea;
+      cursor: pointer;
+      box-shadow: 0 2px 8px rgba(102,126,234,0.4);
+    }
+    input[type="range"]::-moz-range-thumb {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: #667eea;
+      cursor: pointer;
+      border: none;
+      box-shadow: 0 2px 8px rgba(102,126,234,0.4);
+    }
+    .sensor-data {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      font-size: 0.9rem;
+    }
+    .sensor-item {
+      padding: 10px;
+      background: #f8f9fa;
+      border-radius: 8px;
+      text-align: center;
+    }
+    .sensor-value {
+      font-size: 1.2rem;
+      font-weight: bold;
+      color: #667eea;
+      margin-top: 5px;
+    }
+    @media (max-width: 400px) {
+      .container { padding: 10px; }
+      h1 { font-size: 1.5rem; }
+      .control-btn { min-height: 60px; font-size: 1.2rem; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>🤖 Obstacle Bot</h1>
+    
+    <div class="card">
+      <div class="mode-switch">
+        <button class="mode-btn active" id="autoBtn" onclick="setMode('auto')">Auto Mode</button>
+        <button class="mode-btn" id="manualBtn" onclick="setMode('manual')">Manual Mode</button>
+      </div>
+      <div class="status" id="status">Auto Mode - Obstacle Avoidance Active</div>
+    </div>
+
+    <div class="card" id="manualControls" style="display:none;">
+      <h3 style="margin-bottom:15px;color:#667eea;">Manual Controls</h3>
+      <div class="controls">
+        <div class="empty"></div>
+        <button class="control-btn" onmousedown="sendCommand('forward')" onmouseup="sendCommand('stop')" ontouchstart="sendCommand('forward')" ontouchend="sendCommand('stop')">▲</button>
+        <div class="empty"></div>
+        
+        <button class="control-btn" onmousedown="sendCommand('left')" onmouseup="sendCommand('stop')" ontouchstart="sendCommand('left')" ontouchend="sendCommand('stop')">◄</button>
+        <button class="control-btn stop" onclick="sendCommand('stop')">■</button>
+        <button class="control-btn" onmousedown="sendCommand('right')" onmouseup="sendCommand('stop')" ontouchstart="sendCommand('right')" ontouchend="sendCommand('stop')">►</button>
+        
+        <div class="empty"></div>
+        <button class="control-btn" onmousedown="sendCommand('backward')" onmouseup="sendCommand('stop')" ontouchstart="sendCommand('backward')" ontouchend="sendCommand('stop')">▼</button>
+        <div class="empty"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="speed-control">
+        <div class="speed-label">
+          <span>Speed Control</span>
+          <span id="speedValue">200</span>
+        </div>
+        <input type="range" min="0" max="255" value="200" id="speedSlider" oninput="updateSpeed(this.value)">
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:15px;color:#667eea;">Sensor Data</h3>
+      <div class="sensor-data">
+        <div class="sensor-item">
+          <div>Distance</div>
+          <div class="sensor-value" id="distance">-- cm</div>
+        </div>
+        <div class="sensor-item">
+          <div>Front IR</div>
+          <div class="sensor-value" id="frontIR">--</div>
+        </div>
+        <div class="sensor-item">
+          <div>Back IR</div>
+          <div class="sensor-value" id="backIR">--</div>
+        </div>
+        <div class="sensor-item">
+          <div>Current Speed</div>
+          <div class="sensor-value" id="currentSpeed">200</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function setMode(mode) {
+      fetch('/mode?value=' + mode)
+        .then(r => r.text())
+        .then(data => {
+          if(mode === 'auto') {
+            document.getElementById('autoBtn').classList.add('active');
+            document.getElementById('manualBtn').classList.remove('active');
+            document.getElementById('manualControls').style.display = 'none';
+            document.getElementById('status').textContent = 'Auto Mode - Obstacle Avoidance Active';
+          } else {
+            document.getElementById('manualBtn').classList.add('active');
+            document.getElementById('autoBtn').classList.remove('active');
+            document.getElementById('manualControls').style.display = 'block';
+            document.getElementById('status').textContent = 'Manual Mode - Web Control Active';
+          }
+        });
+    }
+
+    function sendCommand(cmd) {
+      fetch('/control?cmd=' + cmd);
+    }
+
+    function updateSpeed(value) {
+      document.getElementById('speedValue').textContent = value;
+      document.getElementById('currentSpeed').textContent = value;
+      fetch('/speed?value=' + value);
+    }
+
+    // Update sensor data periodically
+    setInterval(() => {
+      fetch('/sensors')
+        .then(r => r.json())
+        .then(data => {
+          document.getElementById('distance').textContent = data.distance + ' cm';
+          document.getElementById('frontIR').textContent = data.frontIR ? 'Detected' : 'Clear';
+          document.getElementById('backIR').textContent = data.backIR ? 'Detected' : 'Clear';
+        })
+        .catch(e => console.log('Sensor update failed'));
+    }, 500);
+
+    // Prevent accidental page refresh on pull-down
+    document.body.addEventListener('touchmove', function(e) {
+      if(e.target.tagName !== 'INPUT') e.preventDefault();
+    }, { passive: false });
+  </script>
+</body>
+</html>
+)rawliteral";
+
+void handleRoot() {
+  server.send(200, "text/html", HTML_PAGE);
+}
+
+void handleMode() {
+  if (server.hasArg("value")) {
+    String mode = server.arg("value");
+    if (mode == "auto") {
+      currentMode = AUTO;
+      stopMotors();
+      Serial.println("Mode: AUTO");
+    } else if (mode == "manual") {
+      currentMode = MANUAL;
+      stopMotors();
+      Serial.println("Mode: MANUAL");
+    }
+    server.send(200, "text/plain", "OK");
+  } else {
+    server.send(400, "text/plain", "Missing value");
+  }
+}
+
+void handleControl() {
+  if (currentMode != MANUAL) {
+    server.send(403, "text/plain", "Not in manual mode");
+    return;
+  }
+  
+  if (server.hasArg("cmd")) {
+    String cmd = server.arg("cmd");
+    if (cmd == "forward") {
+      forwardMotors();
+    } else if (cmd == "backward") {
+      backwardMotors();
+    } else if (cmd == "left") {
+      turnLeftMotors();
+    } else if (cmd == "right") {
+      turnRightMotors();
+    } else if (cmd == "stop") {
+      stopMotors();
+    }
+    server.send(200, "text/plain", "OK");
+  } else {
+    server.send(400, "text/plain", "Missing cmd");
+  }
+}
+
+void handleSpeed() {
+  if (server.hasArg("value")) {
+    int speed = server.arg("value").toInt();
+    if (speed >= 0 && speed <= 255) {
+      MOTOR_SPEED = (uint8_t)speed;
+      Serial.print("Speed set to: "); Serial.println(MOTOR_SPEED);
+      server.send(200, "text/plain", "OK");
+    } else {
+      server.send(400, "text/plain", "Invalid speed");
+    }
+  } else {
+    server.send(400, "text/plain", "Missing value");
+  }
+}
+
+void handleSensors() {
+  long dist = readUltrasonicCM();
+  bool frontIr = irDetected(FRONT_IR_PIN, FRONT_IR_ACTIVE_LOW);
+  bool backIr = irDetected(BACK_IR_PIN, BACK_IR_ACTIVE_LOW);
+  
+  String json = "{";
+  json += "\"distance\":" + String(dist) + ",";
+  json += "\"frontIR\":" + String(frontIr ? "true" : "false") + ",";
+  json += "\"backIR\":" + String(backIr ? "true" : "false");
+  json += "}";
+  
+  server.send(200, "application/json", json);
+}
+
+void setupWebServer() {
+  // Setup Access Point
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  
+  IPAddress IP = WiFi.softAPIP();
+  Serial.print("AP IP address: ");
+  Serial.println(IP);
+  
+  // Setup web server routes
+  server.on("/", handleRoot);
+  server.on("/mode", handleMode);
+  server.on("/control", handleControl);
+  server.on("/speed", handleSpeed);
+  server.on("/sensors", handleSensors);
+  
+  server.begin();
+  Serial.println("Web server started");
+}
+
+// ======================== SETUP ========================
 void setup() {
   Serial.begin(115200);
   while (!Serial && millis() < 2000) { }
@@ -193,6 +587,18 @@ void setup() {
 
   stopMotors();
   delay(100);
+  
+  // Setup WiFi AP and Web Server
+  setupWebServer();
+  Serial.println("\n================================");
+  Serial.println("Connect to WiFi AP:");
+  Serial.print("SSID: ");
+  Serial.println(AP_SSID);
+  Serial.print("Password: ");
+  Serial.println(AP_PASSWORD);
+  Serial.print("Open browser: http://");
+  Serial.println(WiFi.softAPIP());
+  Serial.println("================================\n");
 }
 
 // Try to back up safely: check back IR first. If blocked, return false.
@@ -220,64 +626,65 @@ bool safeBackup(unsigned long ms) {
 }
 
 void loop() {
-  // allow changing speed from Serial (send a number 0-255)
-  if (Serial.available()) {
-    int newSpeed = Serial.parseInt();
-    if (newSpeed >= 0 && newSpeed <= 255) {
-      MOTOR_SPEED = (uint8_t)newSpeed;
-      Serial.print("MOTOR_SPEED set to "); Serial.println(MOTOR_SPEED);
-    }
-  }
-  // Read sensors
-  bool frontIr = irDetected(FRONT_IR_PIN, FRONT_IR_ACTIVE_LOW);
-  bool backIr  = irDetected(BACK_IR_PIN, BACK_IR_ACTIVE_LOW);
-  long dist = readUltrasonicCM();
+  // Handle web server clients
+  server.handleClient();
+  
+  // Only run AUTO mode logic if in AUTO mode
+  if (currentMode == AUTO) {
+    // Read sensors
+    bool frontIr = irDetected(FRONT_IR_PIN, FRONT_IR_ACTIVE_LOW);
+    bool backIr  = irDetected(BACK_IR_PIN, BACK_IR_ACTIVE_LOW);
+    long dist = readUltrasonicCM();
 
-  // Debug
-  Serial.print("FRONT_IR="); Serial.print(frontIr);
-  Serial.print("  BACK_IR="); Serial.print(backIr);
-  Serial.print("  SONAR="); Serial.println(dist);
+    // Debug
+    Serial.print("FRONT_IR="); Serial.print(frontIr);
+    Serial.print("  BACK_IR="); Serial.print(backIr);
+    Serial.print("  SONAR="); Serial.println(dist);
 
-  bool sonarObstacle = (dist > 0 && dist <= DISTANCE_THRESHOLD_CM);
+    bool sonarObstacle = (dist > 0 && dist <= DISTANCE_THRESHOLD_CM);
 
-  // If obstacle in front (IR or sonar), avoid
-  if (frontIr || sonarObstacle) {
-    Serial.println("Front obstacle detected!");
-    stopMotors();
-    delay(80);
+    // If obstacle in front (IR or sonar), avoid
+    if (frontIr || sonarObstacle) {
+      Serial.println("Front obstacle detected!");
+      stopMotors();
+      delay(80);
 
-    // Try to back up a bit if safe
-    bool backed = safeBackup(BACKUP_TIME_MS);
+      // Try to back up a bit if safe
+      bool backed = safeBackup(BACKUP_TIME_MS);
 
-    if (!backed) {
-      // Can't back up - try turning sharply without backing
-      Serial.println("Attempting turn because backup unsafe");
-      turnRightMotors();
-      delay(TURN_TIME_MS);
+      if (!backed) {
+        // Can't back up - try turning sharply without backing
+        Serial.println("Attempting turn because backup unsafe");
+        turnRightMotors();
+        delay(TURN_TIME_MS);
+        stopMotors();
+        delay(80);
+      } else {
+        // After backing, pick a turn direction based on sonar or default
+        // If right side clear (simple approach), turn right; else turn left
+        Serial.println("Turning after backup");
+        turnRightMotors();
+        delay(TURN_TIME_MS);
+        stopMotors();
+        delay(80);
+      }
+    } else if (backIr) {
+      // If an obstacle at the back and we are near it, move forward briefly
+      Serial.println("Rear obstacle detected - moving forward briefly");
+      forwardMotors();
+      delay(BACKUP_TIME_MS);
       stopMotors();
       delay(80);
     } else {
-      // After backing, pick a turn direction based on sonar or default
-      // If right side clear (simple approach), turn right; else turn left
-      Serial.println("Turning after backup");
-      turnRightMotors();
-      delay(TURN_TIME_MS);
-      stopMotors();
-      delay(80);
+      // Path clear: go forward
+      forwardMotors();
     }
-  } else if (backIr) {
-    // If an obstacle at the back and we are near it, move forward briefly
-    Serial.println("Rear obstacle detected - moving forward briefly");
-    forwardMotors();
-    delay(BACKUP_TIME_MS);
-    stopMotors();
+
+    // Small loop delay to avoid saturating serial and sensors
     delay(80);
   } else {
-    // Path clear: go forward
-    forwardMotors();
+    // MANUAL mode - just handle web requests, motors controlled by web
+    delay(10);
   }
-
-  // Small loop delay to avoid saturating serial and sensors
-  delay(80);
 }
 
